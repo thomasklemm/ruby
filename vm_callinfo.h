@@ -9,6 +9,7 @@
  */
 
 #include "debug_counter.h"
+#include "internal/box.h"
 #include "internal/class.h"
 #include "shape.h"
 
@@ -319,6 +320,16 @@ struct rb_callcache {
 #define VM_CALLCACHE_UNMARKABLE IMEMO_FL_USER4
 #define VM_CALLCACHE_ON_STACK   IMEMO_FL_USER5
 #define VM_CALLCACHE_INVALID_SUPER IMEMO_FL_USER6
+#define VM_CALLCACHE_PROTECTED  FL_USER12
+/* On a stack copy that passed the protected check, so it may set up a fast path */
+#define VM_CALLCACHE_PROTECTED_PASSED FL_USER13
+
+/* call_ is vm_call_protected, which checks the caller before running call */
+struct rb_callcache_protected {
+    struct rb_callcache cc;
+    VALUE caller_klass; // Weak. A class that passed keeps passing: ancestors only grow.
+    vm_call_handler call;
+};
 
 enum vm_cc_type {
     cc_type_normal, // chained from ccs
@@ -352,7 +363,16 @@ vm_cc_new(VALUE klass,
           enum vm_cc_type type)
 {
     cc_check_class(klass);
-    struct rb_callcache *cc = SHAREABLE_IMEMO_NEW(struct rb_callcache, imemo_callcache, klass);
+    struct rb_callcache *cc;
+    if (type == cc_type_normal && METHOD_ENTRY_VISI(cme) == METHOD_VISI_PROTECTED && !rb_box_available()) {
+        cc = (struct rb_callcache *)rb_imemo_new(imemo_callcache, klass, sizeof(struct rb_callcache_protected), true);
+        ((struct rb_callcache_protected *)cc)->caller_klass = 0;
+        ((struct rb_callcache_protected *)cc)->call = NULL;
+        *(VALUE *)&cc->flags |= VM_CALLCACHE_PROTECTED;
+    }
+    else {
+        cc = SHAREABLE_IMEMO_NEW(struct rb_callcache, imemo_callcache, klass);
+    }
     rb_gc_declare_weak_references((VALUE)cc);
 
     *((struct rb_callable_method_entry_struct **)&cc->cme_) = (struct rb_callable_method_entry_struct *)cme;
@@ -396,6 +416,12 @@ static inline bool
 vm_cc_refinement_p(const struct rb_callcache *cc)
 {
     return (cc->flags & VM_CALLCACHE_REFINEMENT) != 0;
+}
+
+static inline bool
+vm_cc_protected_p(const struct rb_callcache *cc)
+{
+    return (cc->flags & VM_CALLCACHE_PROTECTED) != 0;
 }
 
 #define VM_CC_ON_STACK(clazz, call, aux, cme) \
@@ -548,7 +574,7 @@ static inline void
 vm_cc_attr_index_set(const struct rb_callcache *cc, uint64_t packed_cache)
 {
     uint64_t *attr_value = (uint64_t *)&cc->aux_.attr.value;
-    if (!vm_cc_markable(cc)) {
+    if (!vm_cc_markable(cc) && !(cc->flags & VM_CALLCACHE_PROTECTED_PASSED)) {
         *attr_value = IVAR_CACHE_INIT;
         return;
     }

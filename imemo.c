@@ -436,6 +436,9 @@ rb_imemo_mark_and_move(const struct rb_gc_mark_ctx *ctx, VALUE obj, bool referen
         else if (reference_updating) {
             rb_gc_update_moved_ctx(ctx, (VALUE *)&cc->klass);
             rb_gc_update_moved_ptr_ctx(ctx, (struct rb_callable_method_entry_struct **)&cc->cme_);
+            if (vm_cc_protected_p(cc)) {
+                rb_gc_update_moved_ctx(ctx, &((struct rb_callcache_protected *)cc)->caller_klass);
+            }
 
             RUBY_ASSERT(RB_TYPE_P(cc->klass, T_CLASS) || RB_TYPE_P(cc->klass, T_ICLASS));
             RUBY_ASSERT(IMEMO_TYPE_P((VALUE)cc->cme_, imemo_ment));

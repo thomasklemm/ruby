@@ -5080,7 +5080,7 @@ vm_call_method_each_type(rb_execution_context_t *ec, rb_control_frame_t *cfp, st
 
         const unsigned int aset_mask = (VM_CALL_ARGS_SPLAT | VM_CALL_KW_SPLAT | VM_CALL_KWARG | VM_CALL_FORWARDING);
 
-        if (vm_cc_markable(cc)) {
+        if (vm_cc_markable(cc) || (cc->flags & VM_CALLCACHE_PROTECTED_PASSED)) {
             vm_cc_attr_index_set(cc, IVAR_CACHE_INIT);
             VM_CALL_METHOD_ATTR(v,
                                 vm_call_attrset_direct(ec, cfp, cc, calling->recv),
@@ -5186,6 +5186,50 @@ vm_defined_class_for_protected_call(const rb_callable_method_entry_t *me)
     return NIL_P(refined_class) ? defined_class : refined_class;
 }
 
+static VALUE vm_call_protected(rb_execution_context_t *ec, rb_control_frame_t *cfp, struct rb_calling_info *calling);
+
+static VALUE
+vm_call_protected_on_stack(rb_execution_context_t *ec, rb_control_frame_t *cfp, struct rb_calling_info *calling, vm_call_handler call)
+{
+    const struct rb_callcache *cc = calling->cc;
+    struct rb_callcache_protected *pcc = (struct rb_callcache_protected *)cc;
+    struct rb_callcache cc_on_stack = *cc;
+    FL_SET_RAW((VALUE)&cc_on_stack, VM_CALLCACHE_UNMARKABLE | VM_CALLCACHE_PROTECTED_PASSED);
+    FL_UNSET_RAW((VALUE)&cc_on_stack, VM_CALLCACHE_PROTECTED);
+    *(vm_call_handler *)&cc_on_stack.call_ = call;
+    calling->cc = &cc_on_stack;
+    VALUE val = call(ec, cfp, calling);
+    if (UNLIKELY(cc_on_stack.call_ != call || cc_on_stack.aux_.v != cc->aux_.v) && vm_cc_valid(cc)) {
+        // So that enabling TracePoint resets call_ in clear_attr_cc and clear_bf_cc.
+        *(VALUE *)&cc->flags |= cc_on_stack.flags & (VM_CALLCACHE_IVAR | VM_CALLCACHE_BF);
+        pcc->cc.aux_.v = cc_on_stack.aux_.v;
+        pcc->call = cc_on_stack.call_;
+        // Pairs with the acquire load in vm_call_protected.
+        rbimpl_atomic_ptr_store((volatile void **)&cc->call_, (void *)(uintptr_t)vm_call_protected, RBIMPL_ATOMIC_RELEASE);
+    }
+    return val;
+}
+
+static VALUE
+vm_call_protected(rb_execution_context_t *ec, rb_control_frame_t *cfp, struct rb_calling_info *calling)
+{
+    const struct rb_callcache *cc = calling->cc;
+    struct rb_callcache_protected *pcc = (struct rb_callcache_protected *)cc;
+    // Pairs with the release store in vm_call_protected_on_stack so call is visible.
+    vm_call_handler call = (vm_call_handler)(uintptr_t)rbimpl_atomic_ptr_load((void **)&cc->call_, RBIMPL_ATOMIC_ACQUIRE);
+    if (UNLIKELY(call != vm_call_protected)) {
+        return call(ec, cfp, calling);
+    }
+    VALUE caller_klass = rb_class_of(cfp->self);
+    if (caller_klass != pcc->caller_klass) {
+        if (!rb_obj_is_kind_of(cfp->self, vm_defined_class_for_protected_call(vm_cc_cme(cc)))) {
+            return vm_call_method_missing_body(ec, cfp, calling, calling->cd->ci, MISSING_PROTECTED);
+        }
+        RB_OBJ_WRITE((VALUE)cc, &pcc->caller_klass, caller_klass);
+    }
+    return vm_call_protected_on_stack(ec, cfp, calling, pcc->call);
+}
+
 static inline VALUE
 vm_call_method(rb_execution_context_t *ec, rb_control_frame_t *cfp, struct rb_calling_info *calling)
 {
@@ -5214,8 +5258,10 @@ vm_call_method(rb_execution_context_t *ec, rb_control_frame_t *cfp, struct rb_ca
             if (!(vm_ci_flag(ci) & (VM_CALL_OPT_SEND | VM_CALL_FCALL))) {
                 VALUE defined_class = vm_defined_class_for_protected_call(vm_cc_cme(cc));
                 if (!rb_obj_is_kind_of(cfp->self, defined_class)) {
-                    vm_cc_method_missing_reason_set(cc, MISSING_PROTECTED);
-                    return vm_call_method_missing(ec, cfp, calling);
+                    return vm_call_method_missing_body(ec, cfp, calling, ci, MISSING_PROTECTED);
+                }
+                else if (vm_cc_protected_p(cc)) {
+                    return vm_call_protected_on_stack(ec, cfp, calling, vm_call_method_each_type);
                 }
                 else {
                     /* caching method info to dummy cc */

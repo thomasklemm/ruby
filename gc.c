@@ -1564,6 +1564,12 @@ rb_gc_handle_weak_references(void *objspace, VALUE obj)
                  !gc_weak_reference_alive_p(objspace, (VALUE)cc->cme_))) {
                 vm_cc_invalidate(cc);
             }
+            if (cc->klass != Qundef && vm_cc_protected_p(cc)) {
+                struct rb_callcache_protected *pcc = (struct rb_callcache_protected *)cc;
+                if (!gc_weak_reference_alive_p(objspace, pcc->caller_klass)) {
+                    pcc->caller_klass = 0;
+                }
+            }
             break;
           }
           case imemo_subclasses: {

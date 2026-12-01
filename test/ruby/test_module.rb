@@ -2089,6 +2089,25 @@ class TestModule < Test::Unit::TestCase
     end
   end
 
+  def test_protected_method_called_from_different_caller_classes
+    mod = Module.new do
+      def call_protected(other) = [other.secret, other.value]
+    end
+    owner = Class.new do
+      include mod
+      def initialize = @value = :value
+      protected def secret = :secret
+      protected attr_reader :value
+    end
+    allowed = [owner.new, Class.new(owner).new, Class.new(owner).new]
+    denied = Class.new { include mod }.new
+    receiver = owner.new
+    6.times do |i|
+      assert_equal([:secret, :value], allowed[i % 3].call_protected(receiver))
+      assert_raise(NoMethodError) { denied.call_protected(receiver) }
+    end
+  end
+
   def test_uninitialized_toplevel_constant
     bug3123 = '[ruby-dev:40951]'
     e = assert_raise(NameError) {eval("Bug3123", TOPLEVEL_BINDING)}
