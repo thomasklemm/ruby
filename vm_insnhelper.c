@@ -4239,6 +4239,7 @@ vm_call_cfunc(rb_execution_context_t *ec, rb_control_frame_t *reg_cfp, struct rb
     return vm_call_cfunc_other(ec, reg_cfp, calling);
 }
 
+ALWAYS_INLINE(static VALUE vm_call_ivar_direct(rb_control_frame_t *cfp, const struct rb_callcache *cc, ID id, VALUE obj));
 static VALUE
 vm_call_ivar_direct(rb_control_frame_t *cfp, const struct rb_callcache *cc, ID id, VALUE obj)
 {
