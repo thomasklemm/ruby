@@ -5163,7 +5163,8 @@ NOINLINE(static VALUE vm_call_optimized(rb_execution_context_t *ec, rb_control_f
 
 #define VM_CALL_METHOD_ATTR(var, func, nohook) \
     if (UNLIKELY(ruby_vm_c_events_enabled > 0)) { \
-        if (cc == calling->cc) { /* cc may be a local copy of an unmarkable cache */ \
+        if (cc == calling->cc && /* cc may be a local copy of an unmarkable cache */ \
+            (rb_ec_ractor_hooks(ec)->events & RUBY_EVENT_C_CALL)) { \
             vm_calling_keep_cme(calling); \
             cc = calling->cc; \
         } \

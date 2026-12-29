@@ -142,10 +142,35 @@ class TestMethodCache < Test::Unit::TestCase
       end
       assert_equal(1, trace.enable { receiver.public_send(:foo) })
 
+      klass = Class.new { attr_reader :foo }
+      receiver = klass.new
+      trace = TracePoint.new(:c_call) do |tp|
+        next unless tp.callee_id == :foo
+        tp.disable
+        klass.remove_method(:foo)
+        collect.()
+      end
+      assert_nil(trace.enable { receiver.foo })
+
       klass = Class.new { attr_accessor :foo }
       receiver = klass.new
       TracePoint.new(:c_call) {}.enable { receiver.send(:foo=, 1) }
       assert_equal(1, receiver.foo)
+
+      klass = Class.new { def foo(a: 1, **rest) = [a, rest.size] }
+      key = Object.new
+      key.define_singleton_method(:hash) { :a.hash }
+      Symbol.prepend(Module.new do
+        def ==(other) = super
+        define_method(:eql?) do |other|
+          if other.equal?(key)
+            klass.remove_method(:foo)
+            collect.()
+          end
+          super(other)
+        end
+      end)
+      assert_equal([1, 1], klass.new.foo(**{key => 1}))
     end;
   end
 
