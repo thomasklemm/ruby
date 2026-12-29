@@ -259,7 +259,7 @@ vm_call0_body(rb_execution_context_t *ec, struct rb_calling_info *calling, const
                 !(vm_ci_flag(ci) & (VM_CALL_ARGS_SPLAT | VM_CALL_KW_SPLAT | VM_CALL_KWARG)) &&
                 !calling->kw_splat &&
                 (calling->block_handler == VM_BLOCK_HANDLER_NONE || flags.use_block)) {
-                vm_call_iseq_setup_2(ec, reg_cfp, calling, 0, iseq_param_size(body), body->local_table_size);
+                vm_call_iseq_setup_2(ec, reg_cfp, calling, vm_cc_cme(cc), 0, iseq_param_size(body), body->local_table_size);
             }
             else {
                 // The cc can be from the global cc cache, which isn't keyed on argc: call
@@ -283,18 +283,18 @@ vm_call0_body(rb_execution_context_t *ec, struct rb_calling_info *calling, const
         goto success;
       case VM_METHOD_TYPE_ATTRSET:
         vm_call_check_arity(calling, 1, argv);
-        VM_CALL_METHOD_ATTR(ret,
+        VM_CALL_METHOD_ATTR(ret, vm_cc_cme(cc),
                             rb_ivar_set(calling->recv, vm_cc_cme(cc)->def->body.attr.id, argv[0]),
                             (void)0);
         goto success;
       case VM_METHOD_TYPE_IVAR:
         vm_call_check_arity(calling, 0, argv);
-        VM_CALL_METHOD_ATTR(ret,
+        VM_CALL_METHOD_ATTR(ret, vm_cc_cme(cc),
                             rb_attr_get(calling->recv, vm_cc_cme(cc)->def->body.attr.id),
                             (void)0);
         goto success;
       case VM_METHOD_TYPE_BMETHOD:
-        ret = vm_call_bmethod_body(ec, calling, argv);
+        ret = vm_call_bmethod_body(ec, calling, vm_cc_cme(cc), argv);
         goto success;
       case VM_METHOD_TYPE_ZSUPER:
         {
@@ -353,14 +353,14 @@ vm_call0_body(rb_execution_context_t *ec, struct rb_calling_info *calling, const
             }
           case OPTIMIZED_METHOD_TYPE_STRUCT_AREF:
             vm_call_check_arity(calling, 0, argv);
-            VM_CALL_METHOD_ATTR(ret,
-                                vm_call_opt_struct_aref0(ec, calling),
+            VM_CALL_METHOD_ATTR(ret, vm_cc_cme(cc),
+                                vm_call_opt_struct_aref0(ec, calling, vm_cc_cme(cc)),
                                 (void)0);
             goto success;
           case OPTIMIZED_METHOD_TYPE_STRUCT_ASET:
             vm_call_check_arity(calling, 1, argv);
-            VM_CALL_METHOD_ATTR(ret,
-                                vm_call_opt_struct_aset0(ec, calling, argv[0]),
+            VM_CALL_METHOD_ATTR(ret, vm_cc_cme(cc),
+                                vm_call_opt_struct_aset0(ec, calling, vm_cc_cme(cc), argv[0]),
                                 (void)0);
             goto success;
           case OPTIMIZED_METHOD_TYPE_BLOCK_CALL:
