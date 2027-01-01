@@ -20163,6 +20163,46 @@ mod hir_opt_tests {
     }
 
     #[test]
+    fn specialize_call_to_iseq_reusing_caller_splat_as_rest_parameter() {
+        eval("
+            def callee(first, *rest) = rest
+            def test(args) = callee(*args, 3)
+            test([1, 2])
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:3:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :args@0x1000
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v6:BasicObject = LoadArg :self@0
+          v7:BasicObject = LoadArg :args@1
+          Jump bb3(v6, v7)
+        bb3(v9:BasicObject, v10:BasicObject):
+          v16:ArrayExact = ToNewArray v10
+          PatchPoint NoEPEscape(test)
+          v20:Fixnum[3] = Const Value(3)
+          v22:CUInt64 = LoadField v16, :RBASIC_FLAGS@0x1001
+          v23:CUInt64 = GuardNoBitsSet v22, RUBY_FL_FREEZE=CUInt64(2048)
+          ArrayPush v16, v20
+          v34:CInt64 = ArrayLength v16
+          v35:CInt64[3] = GuardBitEquals v34, CInt64(3) recompile
+          v36:CInt64 = CCall v16, :rb_jit_ruby2_keywords_splat_p@0x1002
+          v37:CInt64[0] = GuardBitEquals v36, CInt64(0)
+          PatchPoint MethodRedefined(#<Class:#<Object>>@0x1008, callee@0x1010, cme:0x1018)
+          PatchPoint NoEPEscape(test)
+          v39:ObjectSubclass[class_exact:#<Class:#<Object>>] = GuardType v9, ObjectSubclass[class_exact:#<Class:#<Object>>] recompile
+          ArrayBehead v16, 1
+          CheckInterrupts
+          Return v16
+        ");
+    }
+
+    #[test]
     fn specialize_call_to_iseq_with_monomorphic_caller_splat() {
         eval("
             def foo(arg) = arg + 1

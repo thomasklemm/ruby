@@ -1176,6 +1176,8 @@ pub enum Insn {
     // more. It can raise, it fires a write barrier, and it can allocate.
     ArrayStore { array: InsnId, index: InsnId, val: InsnId, state: InsnId },
     ArrayPop { array: InsnId, state: InsnId },
+    /// Remove the first `count` elements of `array` in place.
+    ArrayBehead { array: InsnId, count: SplatLength, state: InsnId },
     /// Return the length of the array as a C `long` ([`types::CInt64`])
     ArrayLength { array: InsnId },
     /// Adjust potentially-negative index by the given length, returning the adjusted index. If
@@ -1740,7 +1742,7 @@ macro_rules! for_each_operand_impl {
                 $visit_one!(*val);
                 $visit_one!(*state);
             }
-            Insn::ArrayPop { array, state } => {
+            Insn::ArrayPop { array, state } | Insn::ArrayBehead { array, state, .. } => {
                 $visit_one!(*array);
                 $visit_one!(*state);
             }
@@ -1895,7 +1897,7 @@ impl Insn {
             | Insn::CondBranch { .. } | Insn::CondBranchHasType { .. } | Insn::CondBranchTest { .. }
             | Insn::EntryPoint { .. } | Insn::Return { .. }
             | Insn::PatchPoint { .. } | Insn::SetIvar { .. } | Insn::SetClassVar { .. } | Insn::ArrayExtend { .. }
-            | Insn::ArrayPush { .. } | Insn::SideExit { .. } | Insn::SetGlobal { .. }
+            | Insn::ArrayPush { .. } | Insn::ArrayBehead { .. } | Insn::SideExit { .. } | Insn::SetGlobal { .. }
             | Insn::SetLocal { .. } | Insn::Throw { .. } | Insn::IncrCounter(_) | Insn::IncrCounterPtr { .. }
             | Insn::CheckInterrupts { .. } | Insn::BreakPoint | Insn::Unreachable
             | Insn::StoreField { .. } | Insn::WriteBarrier { .. } | Insn::HashAset { .. }
@@ -2003,6 +2005,13 @@ impl Insn {
             Insn::DupArrayInclude { .. } => effects::Any,
             Insn::ArrayExtend { .. } => effects::Any,
             Insn::ArrayPush { .. } => effects::Any,
+            // If this wrote PatchPoint, optimize_patch_points could place an exit that redoes the send after it.
+            Insn::ArrayBehead { .. } => Effect::read_write(
+                abstract_heaps::Memory,
+                abstract_heaps::Memory
+                    .union(abstract_heaps::Allocator)
+                    .union(abstract_heaps::Control),
+            ),
             Insn::ArrayAref { ..  } => Effect::read_write(abstract_heaps::Memory, abstract_heaps::Empty),
             Insn::ArrayArefChecked { ..  } => Effect::read_write(abstract_heaps::Memory, abstract_heaps::Empty),
             Insn::ArrayStore { .. } => effects::Any,
@@ -2714,6 +2723,7 @@ impl<'a> std::fmt::Display for InsnPrinter<'a> {
             Insn::ToNewArray { val, .. } => write!(f, "ToNewArray {val}"),
             Insn::ArrayExtend { left, right, .. } => write!(f, "ArrayExtend {left}, {right}"),
             Insn::ArrayPush { array, val, .. } => write!(f, "ArrayPush {array}, {val}"),
+            Insn::ArrayBehead { array, count, .. } => write!(f, "ArrayBehead {array}, {count}"),
             Insn::StringIntern { val, .. } => { write!(f, "StringIntern {val}") },
             Insn::AnyToString { val, .. } => { write!(f, "AnyToString {val}") },
             Insn::FixnumToString { val, .. } => { write!(f, "FixnumToString {val}") },
@@ -3247,6 +3257,9 @@ struct SendDirectCall {
     args: Vec<SendDirectArg>,
     /// Optional positional entry selected from the caller's argument count.
     jit_entry_idx: u16,
+    /// The caller splat array passed as the rest argument, and how many of its
+    /// leading elements fill other parameters.
+    rest_behead: Option<(InsnId, SplatLength)>,
 }
 
 /// Why a SendDirect call could not be built, including feature counters that
@@ -3990,7 +4003,7 @@ impl Function {
             | Insn::CondBranch { .. } | Insn::CondBranchHasType { .. } | Insn::CondBranchTest { .. }
             | Insn::Return { .. } | Insn::Throw { .. }
             | Insn::PatchPoint { .. } | Insn::SetIvar { .. } | Insn::SetClassVar { .. } | Insn::ArrayExtend { .. }
-            | Insn::ArrayPush { .. } | Insn::SideExit { .. } | Insn::SetLocal { .. }
+            | Insn::ArrayPush { .. } | Insn::ArrayBehead { .. } | Insn::SideExit { .. } | Insn::SetLocal { .. }
             | Insn::IncrCounter(_) | Insn::IncrCounterPtr { .. }
             | Insn::CheckInterrupts { .. } | Insn::BreakPoint | Insn::Unreachable
             | Insn::StoreField { .. } | Insn::WriteBarrier { .. } | Insn::HashAset { .. } | Insn::ArrayStore { .. }
@@ -4467,12 +4480,14 @@ impl Function {
             return Ok(SendDirectCall {
                 args: caller_args.original.iter().copied().map(SendDirectArg::Existing).collect(),
                 jit_entry_idx: 0,
+                rest_behead: None,
             });
         }
         let args = Self::expand_caller_splat_args(caller_args, caller_splat);
         let (args, kw_bits) = Self::plan_send_direct_keyword_arguments(args, caller_args, iseq)
             .map_err(SendDirectFailure::new)?;
-        let (mut args, jit_entry_idx) = Self::plan_send_direct_rest_parameter(args, iseq)
+        let owned_splat = caller_splat.filter(|_| caller_args.flags & VM_CALL_ARGS_SPLAT_MUT != 0);
+        let (mut args, jit_entry_idx, rest_behead) = Self::plan_send_direct_rest_parameter(args, owned_splat, iseq)
             .map_err(SendDirectFailure::new)?;
         // The hidden kw_bits local sits right after the keyword locals, so pass it
         // as an ordinary argument. The callee's JIT entry takes it like any other
@@ -4484,6 +4499,7 @@ impl Function {
         Ok(SendDirectCall {
             args,
             jit_entry_idx,
+            rest_behead,
         })
     }
 
@@ -4508,6 +4524,11 @@ impl Function {
             self.find_ref(insn_id),
             Insn::Const { .. } | Insn::ArrayAref { .. } | Insn::NewHash { .. } | Insn::NewArray { .. }
         )), "argument preparation must be safe to run twice");
+
+        // Unlike the above, this can't run twice, so no exit may use `exit_state` from here on.
+        if let Some((array, count)) = call.rest_behead {
+            self.push_insn(block, Insn::ArrayBehead { array, count, state: exit_state });
+        }
 
         // If args were reordered or synthesized, create a new snapshot with the updated stack.
         let send_state = if args != original_args {
@@ -4845,14 +4866,16 @@ impl Function {
     /// keyword table order by plan_send_direct_keyword_arguments. This function only reshapes
     /// the positional section before those keyword slots.
     ///
-    /// Returns Ok with (processed_args, jit_entry_idx) if successful, or Err with
+    /// Returns Ok with (processed_args, jit_entry_idx, rest_behead) if successful, or Err with
     /// the fallback reason if direct send isn't possible.
     /// - processed_args: arguments to use for SendDirect after optional rest packing
     /// - jit_entry_idx: number of positional optional parameters provided by the caller
+    /// - rest_behead: see [`SendDirectCall::rest_behead`]
     fn plan_send_direct_rest_parameter(
         args: Vec<SendDirectArg>,
+        owned_splat: Option<CallerSplat>,
         iseq: IseqPtr,
-    ) -> Result<(Vec<SendDirectArg>, u16), SendFallbackReason> {
+    ) -> Result<(Vec<SendDirectArg>, u16, Option<(InsnId, SplatLength)>), SendFallbackReason> {
         let params = unsafe { iseq.params() };
         let lead_num = params.lead_num as usize;
         let opt_num = params.opt_num as usize;
@@ -4873,7 +4896,7 @@ impl Function {
         // Methods without *rest still need the jit_entry_idx computed above,
         // but their positional args do not need repacking.
         if !params.flags.has_rest() {
-            return Ok((args, jit_entry_idx));
+            return Ok((args, jit_entry_idx, None));
         }
 
         // Rebuild [lead, filled opts, rest elements..., post, kw...] into the
@@ -4884,10 +4907,18 @@ impl Function {
         let mut packed_args = args;
         let mut rest_elements = packed_args.split_off(rest_start);
         let suffix = rest_elements.split_off(rest_end - rest_start);
-        packed_args.push(SendDirectArg::RestArray(rest_elements));
+        // Like args_setup_rest_parameter, reuse the splat array when the rest is its tail.
+        let rest_behead = owned_splat.and_then(|splat| {
+            let count = rest_start.checked_sub(splat.arg_idx)?;
+            (rest_end == splat.arg_idx + splat.length as usize).then_some((splat.array, count as SplatLength))
+        });
+        packed_args.push(match rest_behead {
+            Some((array, _)) => SendDirectArg::Existing(array),
+            None => SendDirectArg::RestArray(rest_elements),
+        });
         packed_args.extend(suffix);
 
-        Ok((packed_args, jit_entry_idx))
+        Ok((packed_args, jit_entry_idx, rest_behead.filter(|&(_, count)| count > 0)))
     }
 
     /// Resolve the receiver type for method dispatch optimization.
@@ -9290,6 +9321,7 @@ impl Function {
             }
             Insn::ArrayPush { array, .. }
             | Insn::ArrayPop { array, .. }
+            | Insn::ArrayBehead { array, .. }
             | Insn::ArrayLength { array, .. } => {
                 self.assert_subtype(insn_id, array, types::Array)
             }

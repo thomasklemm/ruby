@@ -19,7 +19,7 @@ use crate::invariants::{
 use crate::gc::append_gc_offsets;
 use crate::jit_frame::PendingJITFrame;
 use crate::payload::{IseqCodePtrs, IseqPayload, IseqStatus, IseqVersion, IseqVersionRef, JITFrame, get_iseq_payload_ptr, get_or_create_iseq_payload};
-use crate::profile::reset_profiles_remaining;
+use crate::profile::{SplatLength, reset_profiles_remaining};
 use crate::perf;
 use crate::state::{can_start_compile, rb_zjit_record_exit_stack, ZJITState};
 use crate::stats::{CompileError, exit_counter_for_compile_error, exit_counter_for_unhandled_hir_insn, incr_counter, incr_counter_by, send_fallback_counter, send_fallback_counter_for_method_type, send_fallback_counter_for_super_method_type, send_fallback_counter_ptr_for_opcode, send_fallback_counter_for_optimized_method_type};
@@ -873,6 +873,7 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
         &Insn::HashAref { hash, key, state } => { gen_hash_aref(jit, asm, function, opnd!(hash), opnd!(key), &function.frame_state(state)) },
         &Insn::HashAset { hash, key, val, state } => { no_output!(gen_hash_aset(jit, asm, function, opnd!(hash), opnd!(key), opnd!(val), &function.frame_state(state))) },
         &Insn::ArrayPush { array, val, state } => { no_output!(gen_array_push(asm, opnd!(array), opnd!(val), &function.frame_state(state))) },
+        &Insn::ArrayBehead { array, count, state } => { no_output!(gen_array_behead(jit, asm, function, opnd!(array), count, &function.frame_state(state))) },
         &Insn::ToNewArray { val, state } => { gen_to_new_array(jit, asm, function, opnd!(val), &function.frame_state(state)) },
         &Insn::ToArray { val, state } => { gen_to_array(jit, asm, function, opnd!(val), &function.frame_state(state)) },
         &Insn::DefinedIvar { self_val, id, pushval, state } => { gen_defined_ivar(jit, asm, function, opnd!(self_val), id, pushval, &function.frame_state(state)) },
@@ -1489,6 +1490,11 @@ fn gen_hash_aset(jit: &mut JITState, asm: &mut Assembler, function: &Function, h
 fn gen_array_push(asm: &mut Assembler, array: Opnd, val: Opnd, state: &FrameState) {
     gen_prepare_leaf_call_with_gc(asm, state);
     asm_ccall!(asm, rb_ary_push, array, val);
+}
+
+fn gen_array_behead(jit: &mut JITState, asm: &mut Assembler, function: &Function, array: Opnd, count: SplatLength, state: &FrameState) {
+    gen_prepare_non_leaf_call(jit, asm, function, state);
+    asm_ccall!(asm, rb_ary_behead, array, c_long::from(count).into());
 }
 
 fn gen_to_new_array(jit: &mut JITState, asm: &mut Assembler, function: &Function, val: Opnd, state: &FrameState) -> lir::Opnd {

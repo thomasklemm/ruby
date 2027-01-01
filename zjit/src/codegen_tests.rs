@@ -9464,6 +9464,37 @@ fn test_hoisted_patch_point_uses_inline_frame_exit_state() {
 }
 
 #[test]
+fn test_hoisted_patch_point_exits_before_splat_array_is_shortened() {
+    with_inlining(|| {
+        let old_max_versions = get_option!(max_versions);
+        set_max_versions(1);
+
+        // `inner_reply`'s PatchPoint exits with the state of the original send, so the
+        // interpreter takes `first` out of the splat array again.
+        eval("
+            def inner_reply(first) = first
+            def leaf(first, *rest) = [inner_reply(first), rest]
+            def call_splat(args) = leaf(*args, 3)
+
+            call_splat([1, 2])
+            call_splat([1, 2])
+            call_splat([1, 2])
+        ");
+        let method_exits = || crate::state::ZJITState::get_counters().exit_patchpoint_method_redefined;
+        let exits_before = method_exits();
+        let result = assert_compiles_allowing_exits("
+            def inner_reply(first) = [:changed, first]
+            call_splat([1, 2])
+        ");
+        let exits = method_exits() - exits_before;
+        set_max_versions(old_max_versions);
+
+        assert_snapshot!(result, @"[[:changed, 1], [2, 3]]");
+        assert_eq!(1, exits, "expected call_splat to take inner_reply's PatchPoint exit");
+    });
+}
+
+#[test]
 fn test_dupn() {
     eval("
         def test(array) = (array[1, 2] ||= :rhs)
@@ -11719,6 +11750,21 @@ fn test_send_caller_splat_arguments_to_complex_parameters() {
         entry([3, 4, 5])
     ");
     assert_snapshot!(assert_compiles("entry([3, 4, 5])"), @"[1, 3, [4], 5, 40]");
+}
+
+#[test]
+fn test_send_caller_splat_arguments_to_mutated_rest_parameter() {
+    eval("
+        def test(first, *rest) = rest << first
+        def owned(args) = test(*args, 3)
+        def borrowed(args) = test(0, *args)
+        owned([1, 2])
+        borrowed([1, 2])
+    ");
+    assert_snapshot!(assert_compiles("
+        args = [1, 2]
+        [owned(args), borrowed(args), args]
+    "), @"[[2, 3, 1], [1, 2, 0], [1, 2]]");
 }
 
 #[test]
